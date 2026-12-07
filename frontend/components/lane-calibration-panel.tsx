@@ -5,15 +5,16 @@ import { createPortal } from 'react-dom';
 
 import {
   laneRequest,
+  laneDraft,
+  laneQuad,
   type LaneControlMessage,
-  type LaneCorners,
   type LanePoint,
   type LaneScreenshotMessage,
   type LaneDebugMetadata,
   isLaneImageSizeValid,
 } from '@/lib/lane-calibration';
 
-const CORNER_NAMES = ['topLeft', 'topRight', 'bottomRight', 'bottomLeft'] as const;
+const CORNER_LABELS = ['oben links (Kopfpin-Linie)', 'oben rechts (Kopfpin-Linie)', 'unten rechts', 'unten links'];
 const HANDLE_SIZE_CSS_PX = 44;
 const MAGNIFIER_RADIUS_CSS_PX = 42;
 
@@ -21,7 +22,7 @@ export default function LaneCalibrationPanel({
   sessionId,
   connected,
   companionConnected,
-  message,
+  receiver,
   send,
   children,
   calibrationControls,
@@ -29,7 +30,7 @@ export default function LaneCalibrationPanel({
   sessionId: string;
   connected: boolean;
   companionConnected: boolean;
-  message: LaneControlMessage | null;
+  receiver: React.RefObject<((message: LaneControlMessage) => void) | null>;
   send: (message: string) => boolean;
   children?: React.ReactNode;
   calibrationControls?: React.ReactNode;
@@ -38,25 +39,24 @@ export default function LaneCalibrationPanel({
   const imageRef = useRef<HTMLImageElement | null>(null);
   const [screenshot, setScreenshot] = useState<LaneScreenshotMessage | null>(null);
   const [debugImage, setDebugImage] = useState<HTMLImageElement | null>(null);
-  const [corners, setCorners] = useState<LaneCorners | null>(null);
-  const [dragging, setDragging] = useState<(typeof CORNER_NAMES)[number] | null>(null);
+  const [points, setPoints] = useState<readonly LanePoint[]>([]);
+  const [manual, setManual] = useState(false);
+  const [dragging, setDragging] = useState<number | null>(null);
   const [pointer, setPointer] = useState<LanePoint | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState('Noch kein Kamerabild geladen.');
   const [open, setOpen] = useState(false);
   const [draftDirty, setDraftDirty] = useState(false);
-  const pendingRequestRef = useRef<string | null>(null);
+  const pendingRequestRef = useRef<{ id: string; screenshotId?: string; applied: boolean } | null>(null);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const cornersRef = useRef<LaneCorners | null>(null);
-  const dragStartRef = useRef<LaneCorners | null>(null);
-  const dragActiveRef = useRef<(typeof CORNER_NAMES)[number] | null>(null);
+  const pointsRef = useRef<readonly LanePoint[]>([]);
+  const dragStartRef = useRef<readonly LanePoint[] | null>(null);
   const dragStartDirtyRef = useRef(false);
-  const dragReleaseRef = useRef(false);
   const launcherRef = useRef<HTMLButtonElement | null>(null);
   const modalRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => { cornersRef.current = corners; }, [corners]);
+  const updatePoints = (next: readonly LanePoint[]) => { pointsRef.current = next; setPoints(next); };
 
   const finishRequest = () => {
     pendingRequestRef.current = null;
@@ -65,71 +65,79 @@ export default function LaneCalibrationPanel({
     setBusy(false);
   };
 
-  const startRequest = (requestId: string) => {
-    pendingRequestRef.current = requestId;
+  const failRequest = (detail: string) => {
+    const request = pendingRequestRef.current;
+    if (request?.screenshotId) {
+      imageRef.current = null;
+      setScreenshot(null);
+      setDebugImage(null);
+      setDraftDirty(false);
+      setManual(false);
+    }
+    finishRequest();
+    setError(request?.applied ? `Kalibrierung übernommen. Neues Kamerabild fehlt: ${detail}` : detail);
+  };
+
+  const startRequest = (id: string, screenshotId?: string) => {
+    pendingRequestRef.current = { id, screenshotId, applied: false };
     if (timeoutRef.current) clearTimeout(timeoutRef.current);
     timeoutRef.current = setTimeout(() => {
-      pendingRequestRef.current = null;
-      timeoutRef.current = null;
-      setBusy(false);
-      setError('Zeitüberschreitung bei der Companion-Anfrage.');
+      failRequest('Zeitüberschreitung bei der Companion-Anfrage.');
     }, 15_000);
   };
 
   useEffect(() => {
-    if (!message) return;
-    if (message.type === 'companion.status' || message.type === 'companion.command.applied' || message.type === 'companion.command.rejected') return;
-    if (message.requestId !== pendingRequestRef.current) return;
-    if (message.type === 'lane.error') {
-      finishRequest();
-      setError(message.payload.message);
-      return;
-    }
-    if (message.type === 'lane.quad.applied') {
-      setStatus('Kalibrierung übernommen. Neues Kamerabild wird geladen…');
-      return;
-    }
-
-    if (!isLaneImageSizeValid(message.payload.image.width, message.payload.image.height)) {
-      finishRequest();
-      setError('Kamerabild hat unzulässige Abmessungen.');
-      return;
-    }
-
-    const image = new Image();
-    image.onload = () => {
-      imageRef.current = image;
-      setScreenshot(message);
-      setCorners(message.payload.corners);
-      cornersRef.current = message.payload.corners;
-      setDraftDirty(false);
-      setDebugImage(null);
-      const encodedCrop = message.payload.debug?.pinDeck;
-      if (encodedCrop && isLaneImageSizeValid(encodedCrop.width, encodedCrop.height)) {
-        const crop = new Image();
-        crop.onload = () => setDebugImage(crop);
-        crop.src = `data:${encodedCrop.mimeType};base64,${encodedCrop.jpegBase64}`;
+    receiver.current = (message) => {
+      if (message.type === 'companion.status' || message.type === 'companion.command.applied' || message.type === 'companion.command.rejected') return;
+      const request = pendingRequestRef.current;
+      if (!request || message.sessionId !== sessionId || message.requestId !== request.id) return;
+      if (message.type === 'lane.error') {
+        failRequest(message.payload.message);
+        return;
       }
-      finishRequest();
-      setError(null);
-      setStatus(message.payload.reason === 'applied' ? 'Kalibrierung übernommen.' : 'Kamerabild ist aktuell.');
-    };
-    image.onerror = () => {
-      finishRequest();
-      setError('Kamerabild konnte nicht angezeigt werden.');
-    };
-    image.src = `data:${message.payload.image.mimeType};base64,${message.payload.image.jpegBase64}`;
-  }, [message]);
+      if (message.type === 'lane.quad.applied') {
+        if (!request.screenshotId || request.screenshotId !== message.payload.screenshotId) return;
+        request.applied = true;
+        setDraftDirty(false);
+        setScreenshot(null);
+        setManual(false);
+        setStatus('Kalibrierung übernommen. Neues Kamerabild wird geladen…');
+        return;
+      }
+      if (request.screenshotId && !request.applied) return;
 
-  useEffect(() => () => {
-    if (timeoutRef.current) clearTimeout(timeoutRef.current);
-  }, []);
-
-  useEffect(() => {
-    if (!connected || !companionConnected) {
-      finishRequest();
-    }
-  }, [companionConnected, connected]);
+      const image = new Image();
+      image.onload = () => {
+        if (pendingRequestRef.current !== request) return;
+        imageRef.current = image;
+        setScreenshot(message);
+        const draft = laneDraft(message.payload);
+        updatePoints(draft.points);
+        setManual(draft.manual);
+        setDraftDirty(false);
+        setDebugImage(null);
+        const encodedCrop = message.payload.debug?.pinDeck;
+        if (encodedCrop && isLaneImageSizeValid(encodedCrop.width, encodedCrop.height)) {
+          const crop = new Image();
+          crop.onload = () => { if (imageRef.current === image) setDebugImage(crop); };
+          crop.src = `data:${encodedCrop.mimeType};base64,${encodedCrop.jpegBase64}`;
+        }
+        finishRequest();
+        setError(null);
+        setStatus(request.applied ? 'Kalibrierung übernommen.' : 'Kamerabild ist aktuell.');
+      };
+      image.onerror = () => {
+        if (pendingRequestRef.current === request) failRequest('Kamerabild konnte nicht angezeigt werden.');
+      };
+      image.src = `data:${message.payload.image.mimeType};base64,${message.payload.image.jpegBase64}`;
+    };
+    return () => {
+      receiver.current = null;
+      pendingRequestRef.current = null;
+      imageRef.current = null;
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+    };
+  }, [receiver, sessionId]);
 
   useEffect(() => {
     if (!open) return;
@@ -138,7 +146,7 @@ export default function LaneCalibrationPanel({
     const first = focusable()?.[0];
     first?.focus();
     const handleKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { setOpen(false); return; }
+      if (event.key === 'Escape') { closeModal(); return; }
       if (event.key !== 'Tab') return;
       const items = focusable();
       if (!items?.length) return;
@@ -154,7 +162,7 @@ export default function LaneCalibrationPanel({
   useEffect(() => {
     const canvas = canvasRef.current;
     const image = imageRef.current;
-    if (!canvas || !image || !corners || !screenshot) return;
+    if (!canvas || !image || !screenshot) return;
     const width = screenshot.payload.image.width;
     const height = screenshot.payload.image.height;
     if (canvas.width !== width || canvas.height !== height) {
@@ -166,7 +174,6 @@ export default function LaneCalibrationPanel({
     context.clearRect(0, 0, width, height);
     context.drawImage(image, 0, 0, width, height);
 
-    const points = CORNER_NAMES.map((name) => corners[name]);
     context.strokeStyle = '#fb7185';
     context.lineWidth = Math.max(3, width / 320);
     context.beginPath();
@@ -176,36 +183,47 @@ export default function LaneCalibrationPanel({
       if (index === 0) context.moveTo(x, y);
       else context.lineTo(x, y);
     });
-    context.closePath();
+    if (points.length === 4) context.closePath();
     context.stroke();
 
-    context.strokeStyle = '#22d3ee';
-    context.lineWidth = Math.max(4, width / 240);
-    context.beginPath();
-    context.moveTo(corners.topLeft.x * width, corners.topLeft.y * height);
-    context.lineTo(corners.topRight.x * width, corners.topRight.y * height);
-    context.stroke();
-    context.fillStyle = '#cffafe';
-    context.font = `700 ${Math.max(14, width / 45)}px sans-serif`;
-    context.fillText('Kopfpin-Linie', corners.topLeft.x * width + 8, corners.topLeft.y * height - 12);
+    if (points.length >= 2) {
+      context.strokeStyle = '#22d3ee';
+      context.lineWidth = Math.max(4, width / 240);
+      context.beginPath();
+      context.moveTo(points[0].x * width, points[0].y * height);
+      context.lineTo(points[1].x * width, points[1].y * height);
+      context.stroke();
+      context.fillStyle = '#cffafe';
+      context.font = `700 ${Math.max(14, width / 45)}px sans-serif`;
+      context.fillText('Kopfpin-Linie', points[0].x * width + 8, points[0].y * height - 12);
+    }
 
     const cssScale = width / Math.max(1, canvas.getBoundingClientRect().width);
     const handleRadius = (HANDLE_SIZE_CSS_PX / 2) * cssScale;
     points.forEach((point, index) => {
       context.beginPath();
       context.arc(point.x * width, point.y * height, handleRadius, 0, Math.PI * 2);
-      context.fillStyle = dragging === CORNER_NAMES[index] ? '#facc15' : '#ffffff';
+      context.fillStyle = dragging === index ? '#facc15' : '#ffffff';
       context.fill();
       context.strokeStyle = '#9f1239';
       context.lineWidth = Math.max(2, cssScale * 2);
       context.stroke();
     });
 
-    if (dragging && pointer) drawMagnifier(context, image, pointer, width, height, cssScale);
-  }, [corners, dragging, pointer, screenshot]);
+    if (pointer) drawMagnifier(context, image, pointer, width, height, cssScale);
+  }, [points, dragging, pointer, screenshot, open]);
 
   const requestScreenshot = () => {
     const request = laneRequest(sessionId, 'lane.screenshot.request', {});
+    imageRef.current = null;
+    setScreenshot(null);
+    setManual(false);
+    setDebugImage(null);
+    updatePoints([]);
+    setDraftDirty(false);
+    setPointer(null);
+    setDragging(null);
+    dragStartRef.current = null;
     setBusy(true);
     startRequest(request.requestId);
     setError(null);
@@ -216,16 +234,16 @@ export default function LaneCalibrationPanel({
     }
   };
 
-  const applyCorners = (draft = cornersRef.current) => {
-    if (!screenshot || !draft) return;
-    if (!isValidCorners(draft)) {
+  const applyCorners = () => {
+    if (!screenshot || !connected || !companionConnected || pendingRequestRef.current) return;
+    const draft = laneQuad(pointsRef.current);
+    if (!draft) {
       setError('Eckpunkte bilden keine gültige Bahnfläche.');
       return;
     }
-    if (pendingRequestRef.current) return;
     const request = laneRequest(sessionId, 'lane.quad.apply', { screenshotId: screenshot.payload.screenshotId, corners: draft });
     setBusy(true);
-    startRequest(request.requestId);
+    startRequest(request.requestId, screenshot.payload.screenshotId);
     setError(null);
     setStatus('Kalibrierung wird übertragen…');
     if (!send(JSON.stringify(request))) {
@@ -234,9 +252,9 @@ export default function LaneCalibrationPanel({
     }
   };
 
-  const setDraftCorners = (next: LaneCorners) => {
-    cornersRef.current = next;
-    setCorners(next);
+  const setDraftPoints = (next: readonly LanePoint[]) => {
+    updatePoints(next);
+    setError(null);
     setDraftDirty(true);
   };
 
@@ -249,53 +267,66 @@ export default function LaneCalibrationPanel({
   };
 
   const handlePointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!corners || pendingRequestRef.current) return;
+    if (!screenshot || pendingRequestRef.current || !event.isPrimary || event.button !== 0) return;
     const position = pointerPosition(event);
+    if (pointsRef.current.length < 4) {
+      setDraftPoints([...pointsRef.current, position]);
+      setPointer(null);
+      return;
+    }
     const rect = event.currentTarget.getBoundingClientRect();
     const radiusX = HANDLE_SIZE_CSS_PX / rect.width;
     const radiusY = HANDLE_SIZE_CSS_PX / rect.height;
-    const nearest = CORNER_NAMES.map((name) => ({
-      name,
-      distance: Math.hypot((corners[name].x - position.x) / radiusX, (corners[name].y - position.y) / radiusY),
+    const nearest = points.map((point, index) => ({
+      index,
+      distance: Math.hypot((point.x - position.x) / radiusX, (point.y - position.y) / radiusY),
     })).sort((left, right) => left.distance - right.distance)[0];
     if (nearest.distance > 1) return;
     event.currentTarget.setPointerCapture(event.pointerId);
-    setDragging(nearest.name);
-    dragActiveRef.current = nearest.name;
-    dragStartRef.current = { ...corners };
+    setDragging(nearest.index);
+    dragStartRef.current = points;
     dragStartDirtyRef.current = draftDirty;
-    dragReleaseRef.current = false;
     setPointer(position);
   };
 
   const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!dragging) return;
+    if (dragging === null || !event.isPrimary || !dragStartRef.current) return;
     const position = pointerPosition(event);
     setPointer(position);
-    if (cornersRef.current) setDraftCorners({ ...cornersRef.current, [dragging]: position });
+    setDraftPoints(pointsRef.current.map((point, i) => i === dragging ? position : point));
   };
 
   const stopDragging = (event: React.PointerEvent<HTMLCanvasElement>) => {
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
-    const activeDrag = dragActiveRef.current;
+    if (!event.isPrimary) return;
     const original = dragStartRef.current;
-    if (event.type === 'pointercancel' && activeDrag) {
-      if (original) { cornersRef.current = original; setCorners(original); }
+    if (event.type === 'pointercancel' && original) {
+      updatePoints(original);
       setDraftDirty(dragStartDirtyRef.current);
-    } else if (activeDrag && original && !dragReleaseRef.current) {
-      dragReleaseRef.current = true;
-      const current = cornersRef.current;
-      const changed = Boolean(current && CORNER_NAMES.some((name) => current[name].x !== original[name].x || current[name].y !== original[name].y));
-      if (changed) applyCorners(current);
+    } else if (!manual && original && pointsRef.current.some((p, i) => p.x !== original[i].x || p.y !== original[i].y)) {
+      applyCorners();
     }
-    dragActiveRef.current = null;
     dragStartRef.current = null;
     setDragging(null);
     setPointer(null);
   };
 
   const debug = screenshot?.payload.debug;
-  const closeModal = () => setOpen(false);
+  const closeModal = () => { finishRequest(); imageRef.current = null; setOpen(false); };
+  const placeWithKeyboard = (event: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (!manual || busy || points.length === 4) return;
+    const cursor = pointer ?? { x: 0.5, y: 0.5 };
+    const step = event.shiftKey ? 0.05 : 0.005;
+    switch (event.key) {
+      case 'ArrowLeft': setPointer({ ...cursor, x: Math.max(0, cursor.x - step) }); break;
+      case 'ArrowRight': setPointer({ ...cursor, x: Math.min(1, cursor.x + step) }); break;
+      case 'ArrowUp': setPointer({ ...cursor, y: Math.max(0, cursor.y - step) }); break;
+      case 'ArrowDown': setPointer({ ...cursor, y: Math.min(1, cursor.y + step) }); break;
+      case 'Enter': setDraftPoints([...points, cursor]); setPointer(null); break;
+      default: return;
+    }
+    event.preventDefault();
+  };
   const modal = open && typeof document !== 'undefined' ? createPortal(
     <div className="fixed inset-0 z-50 grid place-items-center bg-lane-950/70 p-3 backdrop-blur-sm" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeModal(); }}>
       <div ref={modalRef} role="dialog" aria-modal="true" aria-labelledby="lane-calibration-modal-title" className="flex max-h-[calc(100dvh-1.5rem)] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-lane-700 bg-lane-950 shadow-2xl">
@@ -311,7 +342,10 @@ export default function LaneCalibrationPanel({
           )}
           <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_18rem]">
             <div className="min-w-0 overflow-hidden rounded-xl border border-lane-700 bg-black">
-              {screenshot ? <canvas ref={canvasRef} tabIndex={0} className="mx-auto block h-auto max-h-[calc(100dvh-10rem)] w-auto max-w-full touch-none" style={{ aspectRatio: `${screenshot.payload.image.width} / ${screenshot.payload.image.height}` }} onPointerDown={handlePointerDown} onPointerMove={handlePointerMove} onPointerUp={stopDragging} onPointerCancel={stopDragging} aria-label="Kamerabild. Bahnecken mit Maus oder Touch ziehen." /> : <div className="grid min-h-48 place-items-center px-6 text-center text-sm font-bold text-lane-300">{companionConnected ? 'Kamerabild anfordern, um die Bahn einzustellen.' : 'Companion ist nicht verbunden.'}</div>}
+              {manual && <p className="px-3 py-2 text-sm font-bold text-white" aria-live="polite">{points.length < 4
+                ? `${points.length + 1}/4: ${CORNER_LABELS[points.length]} antippen. Tastatur: Pfeiltasten und Eingabe.`
+                : laneQuad(points) ? 'Vier Ecken gesetzt. Prüfen und übernehmen.' : 'Ungültige Bahnfläche. Ecken verschieben oder neu setzen.'}</p>}
+              {screenshot ? <canvas ref={canvasRef} tabIndex={0} className="mx-auto block h-auto max-h-[calc(100dvh-10rem)] w-auto max-w-full touch-none" style={{ aspectRatio: `${screenshot.payload.image.width} / ${screenshot.payload.image.height}` }} onPointerDown={handlePointerDown} onPointerMove={handlePointerMove} onPointerUp={stopDragging} onPointerCancel={stopDragging} onKeyDown={placeWithKeyboard} aria-label="Kamerabild für die Bahnecken" /> : <div className="grid min-h-48 place-items-center px-6 text-center text-sm font-bold text-lane-300">{companionConnected ? 'Kamerabild anfordern, um die Bahn einzustellen.' : 'Companion ist nicht verbunden.'}</div>}
             </div>
             <aside className="space-y-3 rounded-xl border border-lane-800 bg-lane-900/70 p-3" aria-label="Pin-Debugstatus">
               <div className="flex items-center justify-between"><h3 className="font-black text-white">Pin-Deck</h3><span className="text-xs text-lane-400">Companion</span></div>
@@ -319,7 +353,7 @@ export default function LaneCalibrationPanel({
               <DebugStatus debug={debug} />
             </aside>
           </div>
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2"><p className="text-sm font-bold text-lane-300" aria-live="polite">{error ?? status}</p><div className="flex gap-2"><button type="button" onClick={requestScreenshot} disabled={busy || !connected || !companionConnected} className="rounded-full border border-lane-700 px-3 py-2 text-xs font-black text-lane-200 disabled:opacity-40">Aktualisieren</button>{draftDirty && <button type="button" onClick={() => applyCorners()} disabled={busy || !corners || !isValidCorners(corners) || !connected || !companionConnected} className="rounded-full bg-emerald-400 px-3 py-2 text-xs font-black text-emerald-950 disabled:opacity-40">{busy ? 'Bitte warten…' : 'Übernehmen'}</button>}</div></div>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2"><p className="text-sm font-bold text-lane-300" aria-live="polite">{error ?? status}</p><div className="flex flex-wrap gap-2"><button type="button" onClick={requestScreenshot} disabled={busy || !connected || !companionConnected} className="rounded-full border border-lane-700 px-3 py-2 text-xs font-black text-lane-200 disabled:opacity-40">Aktualisieren</button>{manual && points.length > 0 && <button type="button" disabled={busy} onClick={() => { setDraftPoints([]); setPointer(null); }} className="rounded-full border border-lane-700 px-3 py-2 text-xs font-black text-lane-200">Ecken neu setzen</button>}{draftDirty && <button type="button" onClick={applyCorners} disabled={busy || !laneQuad(points) || !connected || !companionConnected} className="rounded-full bg-emerald-400 px-3 py-2 text-xs font-black text-emerald-950 disabled:opacity-40">Übernehmen</button>}</div></div>
         </div>
       </div>
     </div>, document.body,
@@ -411,14 +445,4 @@ function drawMagnifier(
   context.strokeStyle = '#facc15';
   context.lineWidth = Math.max(3, cssScale * 2);
   context.stroke();
-}
-
-function isValidCorners(corners: LaneCorners): boolean {
-  const points = CORNER_NAMES.map((name) => corners[name]);
-  if (points.some((point) => !Number.isFinite(point.x) || !Number.isFinite(point.y) || point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1)) return false;
-  const twiceArea = points.reduce((area, point, index) => {
-    const next = points[(index + 1) % points.length];
-    return area + point.x * next.y - next.x * point.y;
-  }, 0);
-  return twiceArea > 0.01 && points[0].y < points[2].y && points[1].y < points[3].y && points[0].x < points[1].x && points[3].x < points[2].x;
 }

@@ -565,7 +565,7 @@ export default function LivePage() {
   const [pairingToken, setPairingToken] = useState('');
   const [joinBusy, setJoinBusy] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
-  const [laneControlMessage, setLaneControlMessage] = useState<LaneControlMessage | null>(null);
+  const laneReceiver = useRef<((message: LaneControlMessage) => void) | null>(null);
   const [companionStatus, setCompanionStatus] = useState<CompanionStatus | null>(null);
   const [companionCommandMessage, setCompanionCommandMessage] = useState<string | null>(null);
   const [winnerOpen, setWinnerOpen] = useState(false);
@@ -755,7 +755,6 @@ export default function LivePage() {
     seenEventIdsRef.current.clear();
     authoritativeThrowIdsRef.current.clear();
     setConnectionState('closed');
-    setLaneControlMessage(null);
     setCompanionStatus(null);
     setCompanionCommandMessage(null);
     setPairingToken('');
@@ -959,13 +958,14 @@ export default function LivePage() {
           if (cancelled) return;
           const parsed: unknown = JSON.parse(message.data);
           if (isLaneControlMessage(parsed)) {
+            if (parsed.sessionId !== sessionId || socket !== socketRef.current) return;
             if (parsed.type === 'companion.status') setCompanionStatus(parsed.payload);
             if (parsed.type === 'companion.command.applied') {
               setCompanionCommandMessage(`${parsed.payload.command}: ausgeführt`);
               if (typeof parsed.payload.zoom === 'number') setCompanionStatus((current) => current ? { ...current, zoom: parsed.payload.zoom! } : current);
             }
             if (parsed.type === 'companion.command.rejected') setCompanionCommandMessage(`${parsed.payload.command}: ${parsed.payload.message}`);
-            setLaneControlMessage(parsed);
+            laneReceiver.current?.(parsed);
             return;
           }
           const event = parsed as LiveEvent;
@@ -1001,7 +1001,6 @@ export default function LivePage() {
           if (cancelled) return;
           clearEffects();
           setConnectionState('closed');
-          setLaneControlMessage(null);
           if (!cancelled) {
             reconnectTimer = setTimeout(openSocket, 2000);
           }
@@ -1570,10 +1569,11 @@ export default function LivePage() {
         {saveMsg && <section className="rounded-lg border border-emerald-300 bg-emerald-50 p-4 text-sm font-bold text-emerald-800">{saveMsg}</section>}
 
         <LaneCalibrationPanel
+          key={`${session.sessionId}:${connectionState}:${Boolean(session.companionConnected)}`}
           sessionId={session.sessionId}
           connected={connectionState === 'open'}
           companionConnected={Boolean(session?.companionConnected)}
-          message={laneControlMessage}
+          receiver={laneReceiver}
           send={sendLaneMessage}
           calibrationControls={
             <div className="space-y-3">

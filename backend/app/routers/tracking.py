@@ -49,6 +49,9 @@ class CalibrationRequest:
     requester: WebSocket
     companion: WebSocket
     created_at: datetime
+    kind: str
+    screenshot_id: str | None
+    applied: bool = False
 
 
 class LiveSession:
@@ -70,6 +73,8 @@ class LiveSession:
         self.companion_clients: set[WebSocket] = set()
         self.companion_replacement_in_progress = False
         self.calibration_requests: dict[str, CalibrationRequest] = {}
+        # Keep only the editable frame ID, never its image, for each connected viewer.
+        self.calibration_frames: dict[WebSocket, tuple[WebSocket, str]] = {}
         self.events: list[LiveEvent] = []
         self.seen_client_event_ids: set[str] = set()
         self.revision = 0
@@ -437,6 +442,7 @@ async def _append_and_broadcast(session: LiveSession, event: LiveEvent) -> None:
 
     for websocket in stale_clients:
         session.live_clients.discard(websocket)
+        session.calibration_frames.pop(websocket, None)
 
 
 def _speed_from_trajectory(observation: ThrowObservation) -> float | None:
@@ -837,6 +843,18 @@ def _validate_browser_lane_message(message: dict[str, Any]) -> None:
         if not isinstance(payload.get("screenshotId"), str) or not payload["screenshotId"]:
             raise ValueError("screenshotId fehlt.")
         _validate_corners(payload.get("corners"))
+        points = [payload["corners"][name] for name in ("topLeft", "topRight", "bottomRight", "bottomLeft")]
+        tl, tr, br, bl = points
+        if tl["x"] >= tr["x"] or bl["x"] >= br["x"] or tl["y"] >= bl["y"] or tr["y"] >= br["y"]:
+            raise ValueError("Reihenfolge der Bahnecken ist ungültig.")
+        twice_area = 0.0
+        for i, a in enumerate(points):
+            b, c = points[(i + 1) % 4], points[(i + 2) % 4]
+            if (b["x"] - a["x"]) * (c["y"] - b["y"]) <= (b["y"] - a["y"]) * (c["x"] - b["x"]):
+                raise ValueError("Bahnecken bilden keine konvexe Fläche.")
+            twice_area += a["x"] * b["y"] - a["y"] * b["x"]
+        if twice_area <= 0.01:
+            raise ValueError("Bahnfläche ist zu klein.")
         return
     if message_type == "companion.command":
         command = payload.get("command")
@@ -879,7 +897,8 @@ def _validate_companion_lane_message(message: dict[str, Any]) -> None:
             raise ValueError("Screenshot enthält ungültiges Base64.") from exc
         if decoded_size > MAX_CALIBRATION_JPEG_BYTES:
             raise ValueError("Screenshot ist zu groß.")
-        _validate_corners(payload.get("corners"))
+        if payload.get("corners") is not None:
+            _validate_corners(payload["corners"])
         _validate_lane_debug(payload.get("debug"))
         return
     if message_type == "lane.quad.applied":
@@ -983,6 +1002,9 @@ async def _cleanup_calibration_requests(session: LiveSession) -> None:
 
 
 async def _remove_companion_requests(session: LiveSession, companion: WebSocket) -> None:
+    for browser, (owner, _) in list(session.calibration_frames.items()):
+        if owner is companion:
+            session.calibration_frames.pop(browser)
     tied_requests = [
         (request_id, request)
         for request_id, request in session.calibration_requests.items()
@@ -1007,17 +1029,28 @@ async def _handle_browser_calibration_message(session: LiveSession, websocket: W
         if companion is None:
             raise ValueError("Companion ist nicht verbunden.")
         if request_id in session.calibration_requests:
-            session.calibration_requests.pop(request_id, None)
+            raise ValueError("requestId ist bereits in Verwendung.")
+        kind = message["type"]
+        screenshot_id = message["payload"].get("screenshotId")
+        if kind == "lane.quad.apply" and session.calibration_frames.get(websocket) != (companion, screenshot_id):
+            raise ValueError("Kamerabild ist nicht mehr aktuell. Bitte neu anfordern.")
+        if kind == "lane.screenshot.request":
+            for old_id, old in list(session.calibration_requests.items()):
+                if old.requester is websocket and old.kind != "companion.command":
+                    session.calibration_requests.pop(old_id)
         if len(session.calibration_requests) >= MAX_CALIBRATION_REQUESTS:
             raise ValueError("Zu viele offene Kalibrierungsanfragen.")
+        if kind != "companion.command":
+            session.calibration_frames.pop(websocket, None)
         session.calibration_requests[request_id] = CalibrationRequest(
             requester=websocket,
             companion=companion,
             created_at=datetime.now(timezone.utc),
+            kind=kind,
+            screenshot_id=screenshot_id,
         )
         await _relay_ephemeral({companion}, message)
     except ValueError as exc:
-        session.calibration_requests.pop(request_id, None)
         await _send_lane_error(websocket, session.session_id, request_id, str(exc))
 
 
@@ -1049,6 +1082,8 @@ async def companion_tracking_websocket(websocket: WebSocket, session_id: str) ->
     try:
         while True:
             raw_message = await websocket.receive_text()
+            if websocket not in session.companion_clients:
+                break
             request_id = "invalid"
             try:
                 message = _parse_lane_message(raw_message, session.session_id)
@@ -1060,11 +1095,21 @@ async def companion_tracking_websocket(websocket: WebSocket, session_id: str) ->
                     continue
                 request = session.calibration_requests.get(request_id)
                 target = request.requester if request is not None and request.companion is websocket else None
+                if target is None or request is None:
+                    continue
+                if message["type"] == "lane.screenshot":
+                    if request.kind != "lane.screenshot.request" and not request.applied:
+                        continue
+                    session.calibration_frames[target] = (websocket, message["payload"]["screenshotId"])
+                elif message["type"] == "lane.quad.applied":
+                    if request.kind != "lane.quad.apply" or request.screenshot_id != message["payload"]["screenshotId"]:
+                        continue
+                    request.applied = True
+                elif message["type"] != "lane.error" and request.kind != "companion.command":
+                    continue
                 if message["type"] in {"lane.screenshot", "lane.error", "companion.command.applied", "companion.command.rejected"}:
-                    if target is not None:
-                        session.calibration_requests.pop(request_id, None)
-                if target is not None:
-                    await _relay_ephemeral({target}, message)
+                    session.calibration_requests.pop(request_id, None)
+                await _relay_ephemeral({target}, message)
             except ValueError as exc:
                 error_message = _lane_envelope("lane.error", session.session_id, request_id, {"message": str(exc)})
                 request = session.calibration_requests.get(request_id)

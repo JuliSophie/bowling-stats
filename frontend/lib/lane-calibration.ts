@@ -9,6 +9,36 @@ export type LaneCorners = {
   bottomRight: LanePoint;
   bottomLeft: LanePoint;
 };
+const cornerNames = ['topLeft', 'topRight', 'bottomRight', 'bottomLeft'] as const;
+
+function normalizedPoint(point: unknown): point is LanePoint {
+  return typeof point === 'object' && point !== null && 'x' in point && 'y' in point
+    && typeof point.x === 'number' && point.x >= 0 && point.x <= 1
+    && typeof point.y === 'number' && point.y >= 0 && point.y <= 1;
+}
+
+export function laneDraft(payload: LaneScreenshotMessage['payload']) {
+  const { corners } = payload;
+  return {
+    manual: !corners || payload.calibrationMode === 'manual',
+    points: corners ? cornerNames.map(name => corners[name]) : [],
+  };
+}
+
+export function laneQuad(points: readonly LanePoint[]): LaneCorners | null {
+  if (points.length !== 4 || !points.every(normalizedPoint)) return null;
+  const [topLeft, topRight, bottomRight, bottomLeft] = points;
+  if (topLeft.x >= topRight.x || bottomLeft.x >= bottomRight.x ||
+      topLeft.y >= bottomLeft.y || topRight.y >= bottomRight.y) return null;
+  let twiceArea = 0;
+  for (const [i, a] of points.entries()) {
+    const b = points[(i + 1) % 4];
+    const c = points[(i + 2) % 4];
+    if ((b.x - a.x) * (c.y - b.y) <= (b.y - a.y) * (c.x - b.x)) return null;
+    twiceArea += a.x * b.y - a.y * b.x;
+  }
+  return twiceArea > 0.01 ? { topLeft, topRight, bottomRight, bottomLeft } : null;
+}
 
 export type LaneDebugMetadata = {
   pinDeck?: {
@@ -45,7 +75,8 @@ export type LaneScreenshotMessage = LaneEnvelope<
     reason: string;
     capturedAt: string;
     image: { mimeType: 'image/jpeg'; width: number; height: number; jpegBase64: string };
-    corners: LaneCorners;
+    corners?: LaneCorners | null;
+    calibrationMode?: 'manual';
     debug?: LaneDebugMetadata | null;
   }
 >;
@@ -92,6 +123,10 @@ export function isLaneControlMessage(value: unknown): value is LaneControlMessag
 function isLaneScreenshotPayload(payload: unknown): payload is LaneScreenshotMessage['payload'] {
   if (!payload || typeof payload !== 'object') return false;
   const candidate = payload as LaneScreenshotMessage['payload'];
+  if (typeof candidate.screenshotId !== 'string' || !candidate.screenshotId ||
+      typeof candidate.reason !== 'string' || !candidate.reason || typeof candidate.capturedAt !== 'string' || !candidate.capturedAt) return false;
+  const corners = candidate.corners;
+  if (corners != null && (typeof corners !== 'object' || !cornerNames.every(name => normalizedPoint(corners[name])))) return false;
   const image = candidate.image;
   if (!image || image.mimeType !== 'image/jpeg' || !isLaneImageSizeValid(image.width, image.height) || typeof image.jpegBase64 !== 'string' || image.jpegBase64.length > 2_000_000) return false;
   const debug = candidate.debug;
