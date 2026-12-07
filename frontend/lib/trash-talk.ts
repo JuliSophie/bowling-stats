@@ -1,4 +1,5 @@
 import * as T from './trash-talk-texts';
+import { dayRank, sameDayStanding } from './day-standing';
 import { selectTrashTalkV3, type TrashTalkFactContext } from './trash-talk-v3';
 import {
   buildDayScoreContext,
@@ -472,6 +473,9 @@ export function playerDayContext(
   globalAverage?: number,
   factContext?: TrashTalkFactContext | null,
 ) {
+  if (allPlayers.filter((other) => sameDayStanding(other, player)).length > 1) {
+    return `Geteilter Platz ${dayRank(player, allPlayers)} nach Siegen und Punkten.`;
+  }
   const contextual = factContext ? selectTrashTalkV3(factContext) : null;
   if (contextual) return contextual.text;
   const others = allPlayers.filter((item) => item.name !== player.name);

@@ -7,6 +7,7 @@ import { BackButton } from '@/components/navigation-memory';
 import GamePreviewCard from '@/components/game-preview-card';
 import { useGames } from '@/lib/use-games';
 import { useStickyState } from '@/lib/use-sticky-state';
+import { dayLeaders, dayRank } from '@/lib/day-standing';
 import {
   averagePerGameBenchmark,
   dayLossScoreBenchmark,
@@ -511,8 +512,8 @@ export default function DayDetailPage() {
   const highestLosingPoints = dayWinningPointStats.highestLosing?.points ?? null;
 
   const dayWinner = dayPlayers[0];
-  const dayRunnerUp = dayPlayers[1];
-  const dayLastPlace = dayPlayers.length > 1 ? dayPlayers[dayPlayers.length - 1] : null;
+  const leaders = dayLeaders(dayPlayers);
+  const dayLastPlace = dayPlayers.length > leaders.length ? dayPlayers[dayPlayers.length - 1] : null;
   const dayRecap = dayWinner
     ? buildDayRecap({
         seed: `${date}:${dayGames.length}:${dayPlayers.length}`,
@@ -520,7 +521,7 @@ export default function DayDetailPage() {
         playerCount: dayPlayers.length,
         winnerName: dayWinner.name,
         gapToSecond: dayPlayers.length > 1 ? dayWinner.totalPins - Math.max(...dayPlayers.slice(1).map((player) => player.totalPins)) : 0,
-        sharedStanding: !!dayRunnerUp && dayRunnerUp.wins === dayWinner.wins && dayRunnerUp.totalPins === dayWinner.totalPins,
+        sharedStanding: leaders.length > 1,
         topScorer: dayWinningPointStats.bestWinning
           ? { name: dayWinningPointStats.bestWinning.playerName, score: dayWinningPointStats.bestWinning.points }
           : null,
@@ -566,7 +567,7 @@ export default function DayDetailPage() {
           <h1 className="text-2xl font-bold text-lane-900 mt-1">{formatDateDE(date)}</h1>
           <p className="text-sm text-lane-600 mt-2">
             {dayGames.length} Spiel{dayGames.length !== 1 ? 'e' : ''} · {dayGames[0].location}
-            {dayPlayers[0] ? ` · 👑 ${dayPlayers[0].name} (${dayPlayers[0].totalPins} Pins)` : ''}
+            {dayWinner ? ` · ${leaders.length > 1 ? '🤝' : '👑'} ${leaders.map((player) => player.name).join(' & ')} (${dayWinner.totalPins} Pins)` : ''}
           </p>
           {dayRecap && (
             <p className="mt-4 rounded-xl border border-lane-200 bg-lane-50/50 p-4 text-sm leading-relaxed text-lane-700">{dayRecap}</p>
@@ -583,12 +584,12 @@ export default function DayDetailPage() {
         <SectionCard title={`Spieler (${dayPlayers.length})`}>
           <div className="space-y-3">
             {dayPlayers.map((player, i) => (
-              <Link key={player.name} href={`/stats/players/${encodeURIComponent(player.name)}`} className={`flex items-center justify-between gap-3 rounded-lg border p-3 transition hover:-translate-y-0.5 hover:shadow-md ${i === 0 ? 'winner-card' : 'border-lane-200 bg-lane-50 hover:bg-white'}`}>
+              <Link key={player.name} href={`/stats/players/${encodeURIComponent(player.name)}`} className={`flex items-center justify-between gap-3 rounded-lg border p-3 transition hover:-translate-y-0.5 hover:shadow-md ${leaders.includes(player) ? 'winner-card' : 'border-lane-200 bg-lane-50 hover:bg-white'}`}>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className="text-sm font-semibold text-lane-900">{i + 1}.</span>
+                    <span className="text-sm font-semibold text-lane-900">{dayRank(player, dayPlayers)}.</span>
                     <span className="text-base font-semibold text-lane-900">{player.name}</span>
-                    {i === 0 && <span className="text-sm">👑</span>}
+                    {leaders.includes(player) && <span className="text-sm">{leaders.length > 1 ? '🤝' : '👑'}</span>}
                   </div>
                   <p className="text-xs text-lane-600 mt-1">{player.gamesCount} Spiel{player.gamesCount !== 1 ? 'e' : ''} · Median {player.medianScore} · {player.openFrameRate}% offen</p>
                   <p className="mt-1 text-xs font-semibold text-lane-500">{playerDayContext(

@@ -25,9 +25,14 @@ test('day recap and fallback retain total units and true total leader, independe
     if (path === './legacy-catalog') return accessor;
     throw new Error(`Unexpected text-bank import ${path}`);
   });
+  const standing = moduleFrom('./day-standing.ts', (path) => {
+    throw new Error(`Unexpected standing import ${path}`);
+  });
   const talk = moduleFrom('./trash-talk.ts', (path) => {
     if (path === './trash-talk-texts') return texts;
-    if (path === './trash-talk-v3') return { selectTrashTalkV3: () => null };
+    if (path === './day-standing') return standing;
+    if (path === './trash-talk-v3') return { selectTrashTalkV3: (context) =>
+      context?.scope === 'day-score' ? { text: 'Platz 2, aber nur 0 Pins zurück.' } : null };
     if (path === './trash-talk-v2/engine') return {};
     throw new Error(`Unexpected import ${path}`);
   });
@@ -54,6 +59,18 @@ test('day recap and fallback retain total units and true total leader, independe
   assert.match(talk.playerDayContext(players[0], players, 0), /220 Punkte hinter/);
   assert.match(talk.playerDayContext(players[1], players, 1), /170 Punkte hinter/);
   assert.match(talk.playerDayContext(players[2], players, 2), /170 Punkte vor/);
+
+  const tied = [
+    { name: 'Chris', wins: 1, totalPins: 231, avgScore: 115.5, openFrameRate: 20 },
+    { name: 'Sophie', wins: 1, totalPins: 231, avgScore: 115.5, openFrameRate: 70 },
+  ];
+  const recap = talk.buildDayRecap({ ...base, winnerName: 'Chris', gapToSecond: 0, sharedStanding: true });
+  assert.match(recap, /Gleichstand/);
+  assert.doesNotMatch(recap, /gewinnt.*0 Pins/);
+  assert.match(talk.playerDayContext(tied[0], tied, 0), /Geteilter Platz 1/);
+  assert.match(talk.playerDayContext(tied[1], tied, 1, undefined,
+    { scope: 'day-score', score: 231, playerName: 'Sophie', playedAt: '2026-12-05', scenarioFacts: { totalGap: 0 } }),
+    /Geteilter Platz 1/);
 });
 
 function gamesHarness() {

@@ -22,10 +22,14 @@ function runtime() {
     if (name.endsWith('legacy-catalog')) return accessors;
     throw new Error(`Unexpected import ${name}`);
   });
+  const standing = loadTsModule(new URL('./day-standing.ts', import.meta.url), name => {
+    throw new Error(`Unexpected standing import ${name}`);
+  });
   const wrapper = loadTsModule(new URL('./trash-talk.ts', import.meta.url), name => {
     if (name === './trash-talk-texts') return texts;
     if (name === './trash-talk-v3') return core;
     if (name === './trash-talk-v2/engine') return v2;
+    if (name === './day-standing') return standing;
     throw new Error(`Unexpected import ${name}`);
   });
   return { texts, v2, wrapper, setCatalog: value => { active = value; } };
