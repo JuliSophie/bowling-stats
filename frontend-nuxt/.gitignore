@@ -1,7 +1,0 @@
-.nuxt
-.output
-node_modules
-.env
-dist
-test-results
-playwright-report
