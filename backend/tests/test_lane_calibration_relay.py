@@ -71,6 +71,66 @@ class LaneCalibrationRelayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _validate_browser_lane_message(self.envelope("lane.quad.apply", "b", {"screenshotId": "id", "corners": None}))
 
+    def test_dual_tele_apply_is_private_and_requires_matching_ack_before_refresh(self):
+        companion = self.enterContext(self.client.websocket_connect(f"{self.path}/companion-ws", headers=self.lease))
+        browser = self.enterContext(self.client.websocket_connect(f"{self.path}/ws"))
+        other = self.enterContext(self.client.websocket_connect(f"{self.path}/ws"))
+        for socket, count in [(browser, 3), (other, 2)]:
+            for _ in range(count):
+                socket.receive_json()
+
+        corners = {"topLeft": {"x": .47, "y": .2}, "topRight": {"x": .53, "y": .2},
+                   "bottomRight": {"x": .54, "y": .28}, "bottomLeft": {"x": .46, "y": .28}}
+        image = {"mimeType": "image/jpeg", "width": 1280, "height": 720, "jpegBase64": "/9j/2Q=="}
+        frame = {"screenshotId": "main-tele", "reason": "requested", "capturedAt": "now",
+                 "image": image, "corners": corners, "calibrationMode": "manual",
+                 "dual": {"teleImage": image, "wideWindow": [.2, .25, .7, .5], "teleBallCalibrated": False}}
+        browser.send_json(self.envelope("lane.screenshot.request", "capture", {}))
+        self.assertEqual("capture", companion.receive_json()["requestId"])
+        companion.send_json(self.envelope("lane.screenshot", "capture", frame))
+        self.assertEqual(frame, browser.receive_json()["payload"])
+
+        line = [{"x": .28, "y": .39}, {"x": .62, "y": .40}]
+        apply = self.envelope("lane.tele.apply", "apply", {"screenshotId": "main-tele", "wideNear": line, "corners": corners})
+        other.send_json(apply)
+        self.assertEqual("lane.error", other.receive_json()["type"])
+        browser.send_json({**apply, "sessionId": "wrong-session"})
+        self.assertEqual("lane.error", browser.receive_json()["type"])
+        browser.send_json(apply)
+        self.assertEqual(apply, companion.receive_json())
+
+        refresh = self.envelope("lane.screenshot", "apply", {**frame, "screenshotId": "refresh", "reason": "applied",
+                                                             "dual": {**frame["dual"], "teleBallCalibrated": True}})
+        companion.send_json(refresh)  # A screenshot alone does not acknowledge a write.
+        companion.send_json(self.envelope("lane.quad.applied", "apply", {"screenshotId": "main-tele"}))
+        companion.send_json(self.envelope("lane.tele.applied", "apply", {"screenshotId": "different-frame"}))
+        ack = self.envelope("lane.tele.applied", "apply", {"screenshotId": "main-tele"})
+        companion.send_json(ack)
+        companion.send_json(refresh)
+        self.assertEqual(ack, browser.receive_json())
+        self.assertEqual(refresh, browser.receive_json())
+        browser.send_json({**apply, "requestId": "stale"})
+        self.assertEqual("lane.error", browser.receive_json()["type"])
+
+    def test_dual_payload_rejects_bad_image_crop_and_cross_line(self):
+        image = {"mimeType": "image/jpeg", "width": 1280, "height": 720, "jpegBase64": "/9j/2Q=="}
+        frame = {"screenshotId": "id", "reason": "requested", "capturedAt": "now", "image": image}
+        _validate_companion_lane_message(self.envelope("lane.screenshot", "capture", {
+            **frame, "dual": {"teleBallCalibrated": False},
+        }))
+        for field in ({"teleImage": {**image, "width": 5000}}, {"wideWindow": [.2, .2, .5, .5]}):
+            with self.assertRaises(ValueError):
+                _validate_companion_lane_message(self.envelope("lane.screenshot", "capture", {
+                    **frame, "dual": {"teleBallCalibrated": False, **field},
+                }))
+        point = {"x": .1, "y": .2}
+        corners = dict.fromkeys(("topLeft", "topRight", "bottomRight", "bottomLeft"), point)
+        for line in ([point], [point, point], [point, {"x": True, "y": .3}]):
+            with self.assertRaises(ValueError):
+                _validate_browser_lane_message(self.envelope("lane.tele.apply", "apply", {
+                    "screenshotId": "id", "wideNear": line, "corners": corners,
+                }))
+
     def test_refresh_supersedes_pending_capture_and_new_lease_cannot_apply_old_frame(self):
         companion = self.enterContext(self.client.websocket_connect(f"{self.path}/companion-ws", headers=self.lease))
         browser = self.enterContext(self.client.websocket_connect(f"{self.path}/ws"))

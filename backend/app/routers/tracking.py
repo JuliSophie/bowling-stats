@@ -34,6 +34,7 @@ CALIBRATION_PROTOCOL_VERSION = 1
 MAX_CALIBRATION_MESSAGE_CHARS = 2_800_000
 MAX_CALIBRATION_JPEG_BYTES = 1_500_000
 MAX_CALIBRATION_PIN_DECK_JPEG_BYTES = 450_000
+MAX_CALIBRATION_TELE_JPEG_BYTES = 450_000
 MAX_CALIBRATION_IMAGE_EDGE = 2048
 MAX_CALIBRATION_IMAGE_PIXELS = 4_000_000
 # A session is dropped once it has gone this long without any activity (throws, roster
@@ -785,6 +786,7 @@ async def tracking_websocket(websocket: WebSocket, session_id: str) -> None:
         pass
     finally:
         session.live_clients.discard(websocket)
+        session.calibration_frames.pop(websocket, None)
         for request_id, request in list(session.calibration_requests.items()):
             if request.requester is websocket:
                 session.calibration_requests.pop(request_id, None)
@@ -826,10 +828,16 @@ def _validate_corners(corners: Any) -> None:
     if not isinstance(corners, dict) or set(corners) != {"topLeft", "topRight", "bottomRight", "bottomLeft"}:
         raise ValueError("Vier benannte Eckpunkte sind erforderlich.")
     for point in corners.values():
-        if not isinstance(point, dict) or set(point) != {"x", "y"}:
-            raise ValueError("Jeder Eckpunkt benötigt x und y.")
-        if any(not isinstance(point[axis], (int, float)) or isinstance(point[axis], bool) or not 0 <= point[axis] <= 1 for axis in ("x", "y")):
-            raise ValueError("Eckpunkte müssen zwischen 0 und 1 liegen.")
+        _validate_lane_point(point)
+
+
+def _is_normalized(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1
+
+
+def _validate_lane_point(point: Any) -> None:
+    if not isinstance(point, dict) or set(point) != {"x", "y"} or not all(map(_is_normalized, point.values())):
+        raise ValueError("Jeder Bahnpunkt benötigt x und y zwischen 0 und 1.")
 
 
 def _validate_browser_lane_message(message: dict[str, Any]) -> None:
@@ -839,10 +847,20 @@ def _validate_browser_lane_message(message: dict[str, Any]) -> None:
         if payload:
             raise ValueError("Screenshot-Anfrage erwartet ein leeres payload.")
         return
-    if message_type == "lane.quad.apply":
+    if message_type in {"lane.quad.apply", "lane.tele.apply"}:
         if not isinstance(payload.get("screenshotId"), str) or not payload["screenshotId"]:
             raise ValueError("screenshotId fehlt.")
         _validate_corners(payload.get("corners"))
+        if message_type == "lane.tele.apply":
+            line = payload.get("wideNear")
+            if not isinstance(line, list) or len(line) != 2:
+                raise ValueError("Die gemeinsame Querlinie benötigt zwei Main-Bahnpunkte.")
+            for point in line:
+                _validate_lane_point(point)
+            if line[0]["x"] >= line[1]["x"]:
+                raise ValueError("Die Main-Querlinie muss von links nach rechts markiert sein.")
+            # Tele's narrow lane area is checked in native pixels by TeleBallGeometry.
+            return
         points = [payload["corners"][name] for name in ("topLeft", "topRight", "bottomRight", "bottomLeft")]
         tl, tr, br, bl = points
         if tl["x"] >= tr["x"] or bl["x"] >= br["x"] or tl["y"] >= bl["y"] or tr["y"] >= br["y"]:
@@ -877,31 +895,28 @@ def _validate_companion_lane_message(message: dict[str, Any]) -> None:
     if message_type == "lane.screenshot":
         if not isinstance(payload.get("screenshotId"), str) or not payload["screenshotId"]:
             raise ValueError("screenshotId fehlt.")
-        image = payload.get("image")
-        if not isinstance(image, dict) or image.get("mimeType") != "image/jpeg":
-            raise ValueError("Nur JPEG-Screenshots werden akzeptiert.")
-        if any(not isinstance(image.get(key), int) or image[key] <= 0 for key in ("width", "height")):
-            raise ValueError("Bildabmessungen sind ungültig.")
-        if image["width"] > MAX_CALIBRATION_IMAGE_EDGE or image["height"] > MAX_CALIBRATION_IMAGE_EDGE or image["width"] * image["height"] > MAX_CALIBRATION_IMAGE_PIXELS:
-            raise ValueError("Bildabmessungen überschreiten das erlaubte Limit.")
+        _validate_calibration_image(payload.get("image"), MAX_CALIBRATION_JPEG_BYTES)
         if not isinstance(payload.get("reason"), str) or not payload["reason"]:
             raise ValueError("Screenshot-Grund fehlt.")
         if not isinstance(payload.get("capturedAt"), str) or not payload["capturedAt"]:
             raise ValueError("Aufnahmezeit fehlt.")
-        encoded = image.get("jpegBase64")
-        if not isinstance(encoded, str) or len(encoded) > ((MAX_CALIBRATION_JPEG_BYTES + 2) // 3) * 4:
-            raise ValueError("Screenshot ist zu groß.")
-        try:
-            decoded_size = len(base64.b64decode(encoded, validate=True))
-        except (binascii.Error, ValueError) as exc:
-            raise ValueError("Screenshot enthält ungültiges Base64.") from exc
-        if decoded_size > MAX_CALIBRATION_JPEG_BYTES:
-            raise ValueError("Screenshot ist zu groß.")
         if payload.get("corners") is not None:
             _validate_corners(payload["corners"])
+        dual = payload.get("dual")
+        if dual is not None:
+            if not isinstance(dual, dict) or not isinstance(dual.get("teleBallCalibrated"), bool):
+                raise ValueError("Dual-Rear-Kalibrierungsstatus ist ungültig.")
+            if dual.get("teleImage") is not None:
+                _validate_calibration_image(dual["teleImage"], MAX_CALIBRATION_TELE_JPEG_BYTES)
+            window = dual.get("wideWindow")
+            if window is not None and (
+                not isinstance(window, list) or len(window) != 4 or not all(map(_is_normalized, window))
+                or window[0] >= window[2] or window[1] >= window[3] or payload.get("corners") is None
+            ):
+                raise ValueError("Main-Bildausschnitt für die Querlinie ist ungültig.")
         _validate_lane_debug(payload.get("debug"))
         return
-    if message_type == "lane.quad.applied":
+    if message_type in {"lane.quad.applied", "lane.tele.applied"}:
         if not isinstance(payload.get("screenshotId"), str) or not payload["screenshotId"]:
             raise ValueError("screenshotId fehlt.")
         return
@@ -929,6 +944,24 @@ def _validate_companion_lane_message(message: dict[str, Any]) -> None:
             raise ValueError("Ablehnungsgrund fehlt.")
         return
     raise ValueError("Diese Nachrichtenrichtung ist für Companion nicht erlaubt.")
+
+
+def _validate_calibration_image(image: Any, max_bytes: int) -> None:
+    if not isinstance(image, dict) or image.get("mimeType") != "image/jpeg":
+        raise ValueError("Nur JPEG-Screenshots werden akzeptiert.")
+    if any(type(image.get(key)) is not int or image[key] <= 0 for key in ("width", "height")):
+        raise ValueError("Bildabmessungen sind ungültig.")
+    if image["width"] > MAX_CALIBRATION_IMAGE_EDGE or image["height"] > MAX_CALIBRATION_IMAGE_EDGE or image["width"] * image["height"] > MAX_CALIBRATION_IMAGE_PIXELS:
+        raise ValueError("Bildabmessungen überschreiten das erlaubte Limit.")
+    encoded = image.get("jpegBase64")
+    if not isinstance(encoded, str) or not encoded or len(encoded) > ((max_bytes + 2) // 3) * 4:
+        raise ValueError("Screenshot fehlt oder ist zu groß.")
+    try:
+        decoded_size = len(base64.b64decode(encoded, validate=True))
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Screenshot enthält ungültiges Base64.") from exc
+    if decoded_size > max_bytes:
+        raise ValueError("Screenshot ist zu groß.")
 
 
 def _validate_lane_debug(debug: Any) -> None:
@@ -1032,7 +1065,7 @@ async def _handle_browser_calibration_message(session: LiveSession, websocket: W
             raise ValueError("requestId ist bereits in Verwendung.")
         kind = message["type"]
         screenshot_id = message["payload"].get("screenshotId")
-        if kind == "lane.quad.apply" and session.calibration_frames.get(websocket) != (companion, screenshot_id):
+        if kind in {"lane.quad.apply", "lane.tele.apply"} and session.calibration_frames.get(websocket) != (companion, screenshot_id):
             raise ValueError("Kamerabild ist nicht mehr aktuell. Bitte neu anfordern.")
         if kind == "lane.screenshot.request":
             for old_id, old in list(session.calibration_requests.items()):
@@ -1101,8 +1134,9 @@ async def companion_tracking_websocket(websocket: WebSocket, session_id: str) ->
                     if request.kind != "lane.screenshot.request" and not request.applied:
                         continue
                     session.calibration_frames[target] = (websocket, message["payload"]["screenshotId"])
-                elif message["type"] == "lane.quad.applied":
-                    if request.kind != "lane.quad.apply" or request.screenshot_id != message["payload"]["screenshotId"]:
+                elif message["type"] in {"lane.quad.applied", "lane.tele.applied"}:
+                    expected_ack = {"lane.quad.apply": "lane.quad.applied", "lane.tele.apply": "lane.tele.applied"}.get(request.kind)
+                    if message["type"] != expected_ack or request.screenshot_id != message["payload"]["screenshotId"]:
                         continue
                     request.applied = True
                 elif message["type"] != "lane.error" and request.kind != "companion.command":

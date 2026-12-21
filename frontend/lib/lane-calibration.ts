@@ -9,6 +9,9 @@ export type LaneCorners = {
   bottomRight: LanePoint;
   bottomLeft: LanePoint;
 };
+export type LaneImage = { mimeType: 'image/jpeg'; width: number; height: number; jpegBase64: string };
+export type LaneWindow = [number, number, number, number];
+export type TeleBallDraft = { wideNear: [LanePoint, LanePoint]; corners: LaneCorners };
 const cornerNames = ['topLeft', 'topRight', 'bottomRight', 'bottomLeft'] as const;
 
 function normalizedPoint(point: unknown): point is LanePoint {
@@ -38,6 +41,17 @@ export function laneQuad(points: readonly LanePoint[]): LaneCorners | null {
     twiceArea += a.x * b.y - a.y * b.x;
   }
   return twiceArea > 0.01 ? { topLeft, topRight, bottomRight, bottomLeft } : null;
+}
+
+export function teleBallDraft(wide: readonly LanePoint[], tele: readonly LanePoint[]): TeleBallDraft | null {
+  if (wide.length !== 2 || tele.length !== 4 || ![...wide, ...tele].every(normalizedPoint)) return null;
+  const [left, right] = wide;
+  const [topLeft, topRight, bottomLeft, bottomRight] = tele;
+  if (left.x >= right.x || topLeft.x >= topRight.x || bottomLeft.x >= bottomRight.x ||
+      topLeft.y >= bottomLeft.y || topRight.y >= bottomRight.y) return null;
+  // Tele can occupy a narrow part of the original image; the Companion validates
+  // the physical projection and minimum height in native pixels.
+  return { wideNear: [left, right], corners: { topLeft, topRight, bottomRight, bottomLeft } };
 }
 
 export type LaneDebugMetadata = {
@@ -74,16 +88,18 @@ export type LaneScreenshotMessage = LaneEnvelope<
     screenshotId: string;
     reason: string;
     capturedAt: string;
-    image: { mimeType: 'image/jpeg'; width: number; height: number; jpegBase64: string };
+    image: LaneImage;
     corners?: LaneCorners | null;
     calibrationMode?: 'manual';
     debug?: LaneDebugMetadata | null;
+    dual?: { teleImage?: LaneImage; wideWindow?: LaneWindow; teleBallCalibrated: boolean };
   }
 >;
 
 export type LaneControlMessage =
   | LaneScreenshotMessage
   | LaneEnvelope<'lane.quad.applied', { screenshotId: string }>
+  | LaneEnvelope<'lane.tele.applied', { screenshotId: string }>
   | LaneEnvelope<'companion.status', CompanionStatus>
   | LaneEnvelope<'companion.command.applied', { command: CompanionCommand } & Partial<CompanionStatus>>
   | LaneEnvelope<'companion.command.rejected', { command: CompanionCommand; message: string }>
@@ -104,6 +120,7 @@ export type CompanionCommand = 'calibrate' | 'accept-lane' | 'mark-pins' | 'clea
 export type LaneBrowserMessage =
   | LaneEnvelope<'lane.screenshot.request', Record<string, never>>
   | LaneEnvelope<'lane.quad.apply', { screenshotId: string; corners: LaneCorners }>
+  | LaneEnvelope<'lane.tele.apply', { screenshotId: string } & TeleBallDraft>
   | LaneEnvelope<'companion.command', { command: CompanionCommand; zoom?: number }>;
 
 export function isLaneControlMessage(value: unknown): value is LaneControlMessage {
@@ -113,7 +130,7 @@ export function isLaneControlMessage(value: unknown): value is LaneControlMessag
     message.protocolVersion === LANE_PROTOCOL_VERSION &&
     typeof message.sessionId === 'string' &&
     typeof message.requestId === 'string' &&
-    (message.type === 'lane.screenshot' || message.type === 'lane.quad.applied' || message.type === 'lane.error'
+    (message.type === 'lane.screenshot' || message.type === 'lane.quad.applied' || message.type === 'lane.tele.applied' || message.type === 'lane.error'
       || message.type === 'companion.status' || message.type === 'companion.command.applied' || message.type === 'companion.command.rejected') &&
     Boolean(message.payload && typeof message.payload === 'object')
     && (message.type !== 'lane.screenshot' || isLaneScreenshotPayload(message.payload))
@@ -127,8 +144,16 @@ function isLaneScreenshotPayload(payload: unknown): payload is LaneScreenshotMes
       typeof candidate.reason !== 'string' || !candidate.reason || typeof candidate.capturedAt !== 'string' || !candidate.capturedAt) return false;
   const corners = candidate.corners;
   if (corners != null && (typeof corners !== 'object' || !cornerNames.every(name => normalizedPoint(corners[name])))) return false;
-  const image = candidate.image;
-  if (!image || image.mimeType !== 'image/jpeg' || !isLaneImageSizeValid(image.width, image.height) || typeof image.jpegBase64 !== 'string' || image.jpegBase64.length > 2_000_000) return false;
+  if (!isLaneImage(candidate.image, 2_000_000)) return false;
+  const dual = candidate.dual;
+  if (dual !== undefined) {
+    if (!dual || typeof dual.teleBallCalibrated !== 'boolean' ||
+        (dual.teleImage !== undefined && !isLaneImage(dual.teleImage, 600_000))) return false;
+    const window = dual.wideWindow;
+    if (window !== undefined && (!corners || !Array.isArray(window) || window.length !== 4 ||
+        !window.every(value => Number.isFinite(value) && value >= 0 && value <= 1) ||
+        window[0] >= window[2] || window[1] >= window[3])) return false;
+  }
   const debug = candidate.debug;
   if (debug == null) return true;
   const crop = debug.pinDeck;
@@ -137,6 +162,11 @@ function isLaneScreenshotPayload(payload: unknown): payload is LaneScreenshotMes
   return !status || [status.standing, status.total, status.down].every((value) => Number.isInteger(value) && value >= 0 && value <= 10)
     && [status.referenceAvailable, status.pinCountingArmed, status.deckSettled, status.autoReferenceReady].every((value) => typeof value === 'boolean')
     && typeof status.autoReferenceStatus === 'string' && status.autoReferenceStatus.length <= 160;
+}
+
+function isLaneImage(image: LaneImage | undefined, maxChars: number): boolean {
+  return Boolean(image && image.mimeType === 'image/jpeg' && isLaneImageSizeValid(image.width, image.height) &&
+    typeof image.jpegBase64 === 'string' && image.jpegBase64.length > 0 && image.jpegBase64.length <= maxChars);
 }
 
 export function laneRequest(

@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
+import TeleBallCalibrationEditor from '@/components/tele-ball-calibration-editor';
 import {
   laneRequest,
   laneDraft,
@@ -11,6 +12,7 @@ import {
   type LanePoint,
   type LaneScreenshotMessage,
   type LaneDebugMetadata,
+  type TeleBallDraft,
   isLaneImageSizeValid,
 } from '@/lib/lane-calibration';
 
@@ -47,8 +49,9 @@ export default function LaneCalibrationPanel({
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState('Noch kein Kamerabild geladen.');
   const [open, setOpen] = useState(false);
+  const [showTele, setShowTele] = useState(false);
   const [draftDirty, setDraftDirty] = useState(false);
-  const pendingRequestRef = useRef<{ id: string; screenshotId?: string; applied: boolean } | null>(null);
+  const pendingRequestRef = useRef<{ id: string; screenshotId?: string; ack?: 'lane.quad.applied' | 'lane.tele.applied'; applied: boolean } | null>(null);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pointsRef = useRef<readonly LanePoint[]>([]);
   const dragStartRef = useRef<readonly LanePoint[] | null>(null);
@@ -78,8 +81,8 @@ export default function LaneCalibrationPanel({
     setError(request?.applied ? `Kalibrierung übernommen. Neues Kamerabild fehlt: ${detail}` : detail);
   };
 
-  const startRequest = (id: string, screenshotId?: string) => {
-    pendingRequestRef.current = { id, screenshotId, applied: false };
+  const startRequest = (id: string, screenshotId?: string, ack?: 'lane.quad.applied' | 'lane.tele.applied') => {
+    pendingRequestRef.current = { id, screenshotId, ack, applied: false };
     if (timeoutRef.current) clearTimeout(timeoutRef.current);
     timeoutRef.current = setTimeout(() => {
       failRequest('Zeitüberschreitung bei der Companion-Anfrage.');
@@ -95,8 +98,8 @@ export default function LaneCalibrationPanel({
         failRequest(message.payload.message);
         return;
       }
-      if (message.type === 'lane.quad.applied') {
-        if (!request.screenshotId || request.screenshotId !== message.payload.screenshotId) return;
+      if (message.type === 'lane.quad.applied' || message.type === 'lane.tele.applied') {
+        if (request.ack !== message.type || request.screenshotId !== message.payload.screenshotId) return;
         request.applied = true;
         setDraftDirty(false);
         setScreenshot(null);
@@ -109,8 +112,13 @@ export default function LaneCalibrationPanel({
       const image = new Image();
       image.onload = () => {
         if (pendingRequestRef.current !== request) return;
+        if (image.naturalWidth !== message.payload.image.width || image.naturalHeight !== message.payload.image.height) {
+          failRequest('Die Kamerabild-Abmessungen stimmen nicht.');
+          return;
+        }
         imageRef.current = image;
         setScreenshot(message);
+        if (!message.payload.dual) setShowTele(false);
         const draft = laneDraft(message.payload);
         updatePoints(draft.points);
         setManual(draft.manual);
@@ -124,7 +132,10 @@ export default function LaneCalibrationPanel({
         }
         finishRequest();
         setError(null);
-        setStatus(request.applied ? 'Kalibrierung übernommen.' : 'Kamerabild ist aktuell.');
+        setStatus(request.applied
+          ? request.ack === 'lane.tele.applied' ? 'Tele-Ballbahn übernommen.'
+            : message.payload.dual ? 'Main/Wide-Bahn übernommen.' : 'Kalibrierung übernommen.'
+          : 'Kamerabild ist aktuell.');
       };
       image.onerror = () => {
         if (pendingRequestRef.current === request) failRequest('Kamerabild konnte nicht angezeigt werden.');
@@ -211,7 +222,7 @@ export default function LaneCalibrationPanel({
     });
 
     if (pointer) drawMagnifier(context, image, pointer, width, height, cssScale);
-  }, [points, dragging, pointer, screenshot, open]);
+  }, [points, dragging, pointer, screenshot, open, showTele]);
 
   const requestScreenshot = () => {
     const request = laneRequest(sessionId, 'lane.screenshot.request', {});
@@ -241,9 +252,15 @@ export default function LaneCalibrationPanel({
       setError('Eckpunkte bilden keine gültige Bahnfläche.');
       return;
     }
-    const request = laneRequest(sessionId, 'lane.quad.apply', { screenshotId: screenshot.payload.screenshotId, corners: draft });
+    sendCalibration('lane.quad.apply', { corners: draft });
+  };
+
+  const sendCalibration = (type: 'lane.quad.apply' | 'lane.tele.apply', draft: { corners: NonNullable<ReturnType<typeof laneQuad>> } | TeleBallDraft) => {
+    if (!screenshot || !connected || !companionConnected || pendingRequestRef.current) return;
+    const { screenshotId } = screenshot.payload;
+    const request = laneRequest(sessionId, type, { screenshotId, ...draft });
     setBusy(true);
-    startRequest(request.requestId, screenshot.payload.screenshotId);
+    startRequest(request.requestId, screenshotId, type === 'lane.tele.apply' ? 'lane.tele.applied' : 'lane.quad.applied');
     setError(null);
     setStatus('Kalibrierung wird übertragen…');
     if (!send(JSON.stringify(request))) {
@@ -312,6 +329,7 @@ export default function LaneCalibrationPanel({
   };
 
   const debug = screenshot?.payload.debug;
+  const dual = screenshot?.payload.dual;
   const closeModal = () => { finishRequest(); imageRef.current = null; setOpen(false); };
   const placeWithKeyboard = (event: React.KeyboardEvent<HTMLCanvasElement>) => {
     if (!manual || busy || points.length === 4) return;
@@ -331,7 +349,7 @@ export default function LaneCalibrationPanel({
     <div className="fixed inset-0 z-50 grid place-items-center bg-lane-950/70 p-3 backdrop-blur-sm" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeModal(); }}>
       <div ref={modalRef} role="dialog" aria-modal="true" aria-labelledby="lane-calibration-modal-title" className="flex max-h-[calc(100dvh-1.5rem)] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-lane-700 bg-lane-950 shadow-2xl">
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-lane-800 px-4 py-3">
-          <div><p className="eyebrow text-lane-400">Remote-Kalibrierung</p><h2 id="lane-calibration-modal-title" className="text-lg font-black text-white">Bahnecken einstellen</h2></div>
+          <div><p className="eyebrow text-lane-400">Remote-Kalibrierung</p><h2 id="lane-calibration-modal-title" className="text-lg font-black text-white">{showTele ? 'Tele-Ballbahn einstellen' : 'Bahnecken einstellen'}</h2></div>
           <button type="button" onClick={closeModal} aria-label="Kalibrierung schließen" className="grid h-10 w-10 place-items-center rounded-full border border-lane-700 text-xl text-white focus:outline-none focus:ring-2 focus:ring-coral">×</button>
         </div>
         <div className="min-h-0 overflow-y-auto p-3 sm:p-5">
@@ -340,20 +358,44 @@ export default function LaneCalibrationPanel({
               {calibrationControls}
             </div>
           )}
-          <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_18rem]">
+          {dual && <div className="mb-3 flex flex-wrap gap-2">
+            {(['Main/Wide-Bahn', 'Tele-Ballbahn'] as const).map((label, index) => <button
+              key={label} type="button" aria-pressed={showTele === Boolean(index)} disabled={busy}
+              onClick={() => setShowTele(Boolean(index))}
+              className={`rounded-full border px-3 py-2 text-xs font-black ${showTele === Boolean(index) ? 'border-cyan-400 text-cyan-200' : 'border-lane-700 text-lane-200'}`}
+            >{label}</button>)}
+            <span className="self-center text-xs text-lane-300">{dual.teleBallCalibrated ? 'Tele-Ballbahn kalibriert' : 'Tele-Ballbahn noch nicht kalibriert'}</span>
+          </div>}
+          {showTele && screenshot && dual ? (
+            dual.teleImage && dual.wideWindow ? <TeleBallCalibrationEditor
+              key={screenshot.payload.screenshotId}
+              main={screenshot.payload.image}
+              tele={dual.teleImage}
+              wideWindow={dual.wideWindow}
+              disabled={busy || !connected || !companionConnected || draftDirty}
+              onApply={(draft) => sendCalibration('lane.tele.apply', draft)}
+            /> : <p role="status" className="space-y-1 rounded-xl border border-lane-700 p-3 text-sm text-lane-200">
+              {!dual.wideWindow && <span className="block">Zuerst die Main/Wide-Bahn übernehmen.</span>}
+              {!dual.teleImage && <span className="block">Kein aktuelles Tele-Bild verfügbar. Prüfe die Tele-Kamera am Companion und aktualisiere das Bild.</span>}
+            </p>
+          ) : <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_18rem]">
             <div className="min-w-0 overflow-hidden rounded-xl border border-lane-700 bg-black">
               {manual && <p className="px-3 py-2 text-sm font-bold text-white" aria-live="polite">{points.length < 4
                 ? `${points.length + 1}/4: ${CORNER_LABELS[points.length]} antippen. Tastatur: Pfeiltasten und Eingabe.`
                 : laneQuad(points) ? 'Vier Ecken gesetzt. Prüfen und übernehmen.' : 'Ungültige Bahnfläche. Ecken verschieben oder neu setzen.'}</p>}
-              {screenshot ? <canvas ref={canvasRef} tabIndex={0} className="mx-auto block h-auto max-h-[calc(100dvh-10rem)] w-auto max-w-full touch-none" style={{ aspectRatio: `${screenshot.payload.image.width} / ${screenshot.payload.image.height}` }} onPointerDown={handlePointerDown} onPointerMove={handlePointerMove} onPointerUp={stopDragging} onPointerCancel={stopDragging} onKeyDown={placeWithKeyboard} aria-label="Kamerabild für die Bahnecken" /> : <div className="grid min-h-48 place-items-center px-6 text-center text-sm font-bold text-lane-300">{companionConnected ? 'Kamerabild anfordern, um die Bahn einzustellen.' : 'Companion ist nicht verbunden.'}</div>}
+              {screenshot ? <canvas ref={canvasRef} tabIndex={0} className="mx-auto block h-auto w-full touch-none" style={{
+                aspectRatio: `${screenshot.payload.image.width} / ${screenshot.payload.image.height}`,
+                maxWidth: `min(${screenshot.payload.image.width}px, ${(screenshot.payload.image.width / screenshot.payload.image.height) * 78}dvh)`,
+              }} onPointerDown={handlePointerDown} onPointerMove={handlePointerMove} onPointerUp={stopDragging} onPointerCancel={stopDragging} onKeyDown={placeWithKeyboard} aria-label={dual ? 'Main/Wide-Bild für die Bahnecken' : 'Kamerabild für die Bahnecken'} /> : <div className="grid min-h-48 place-items-center px-6 text-center text-sm font-bold text-lane-300">{companionConnected ? 'Kamerabild anfordern, um die Bahn einzustellen.' : 'Companion ist nicht verbunden.'}</div>}
             </div>
             <aside className="space-y-3 rounded-xl border border-lane-800 bg-lane-900/70 p-3" aria-label="Pin-Debugstatus">
               <div className="flex items-center justify-between"><h3 className="font-black text-white">Pin-Deck</h3><span className="text-xs text-lane-400">Companion</span></div>
               {debugImage ? <div className="overflow-hidden rounded-lg border border-lane-700 bg-black"><div className="relative"><img src={debugImage.src} alt="Annotiertes Pin-Deck vom Companion" className="block h-auto w-full" />{debug?.pinDeck?.laneEndLine && <CropLine line={debug.pinDeck.laneEndLine} />}<span className="absolute bottom-1 left-1 rounded bg-black/70 px-1 text-[10px] font-bold text-amber-300">Kopfpin-Linie</span></div></div> : <div className="grid aspect-square place-items-center rounded-lg bg-black px-3 text-center text-xs text-lane-400">Kein Pin-Deck-Bild verfügbar.</div>}
               <DebugStatus debug={debug} />
             </aside>
-          </div>
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2"><p className="text-sm font-bold text-lane-300" aria-live="polite">{error ?? status}</p><div className="flex flex-wrap gap-2"><button type="button" onClick={requestScreenshot} disabled={busy || !connected || !companionConnected} className="rounded-full border border-lane-700 px-3 py-2 text-xs font-black text-lane-200 disabled:opacity-40">Aktualisieren</button>{manual && points.length > 0 && <button type="button" disabled={busy} onClick={() => { setDraftPoints([]); setPointer(null); }} className="rounded-full border border-lane-700 px-3 py-2 text-xs font-black text-lane-200">Ecken neu setzen</button>}{draftDirty && <button type="button" onClick={applyCorners} disabled={busy || !laneQuad(points) || !connected || !companionConnected} className="rounded-full bg-emerald-400 px-3 py-2 text-xs font-black text-emerald-950 disabled:opacity-40">Übernehmen</button>}</div></div>
+          </div>}
+          {showTele && draftDirty && <p className="mt-2 text-sm text-lane-200">Main/Wide-Änderungen zuerst übernehmen oder das Kamerabild aktualisieren.</p>}
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2"><p className="text-sm font-bold text-lane-300" aria-live="polite">{error ?? status}</p><div className="flex flex-wrap gap-2"><button type="button" onClick={requestScreenshot} disabled={busy || !connected || !companionConnected} className="rounded-full border border-lane-700 px-3 py-2 text-xs font-black text-lane-200 disabled:opacity-40">Aktualisieren</button>{!showTele && manual && points.length > 0 && <button type="button" disabled={busy} onClick={() => { setDraftPoints([]); setPointer(null); }} className="rounded-full border border-lane-700 px-3 py-2 text-xs font-black text-lane-200">Ecken neu setzen</button>}{!showTele && draftDirty && <button type="button" onClick={applyCorners} disabled={busy || !laneQuad(points) || !connected || !companionConnected} className="rounded-full bg-emerald-400 px-3 py-2 text-xs font-black text-emerald-950 disabled:opacity-40">Übernehmen</button>}</div></div>
         </div>
       </div>
     </div>, document.body,
@@ -372,6 +414,7 @@ export default function LaneCalibrationPanel({
           type="button"
           onClick={() => {
             setOpen(true);
+            setShowTele(false);
             if (connected && companionConnected) requestScreenshot();
           }}
           className="primary-action"
