@@ -2,7 +2,6 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { useEffect, useState } from 'react';
 
 const NAV_ITEMS = [
   { href: '/', label: 'Home', icon: '⌂' },
@@ -11,51 +10,27 @@ const NAV_ITEMS = [
   { href: '/stats/players', label: 'Bestenliste', icon: '🏆' },
 ];
 
-const THEME_STORAGE_KEY = 'bowling-theme';
-type Theme = 'light' | 'dark';
-
-function isTheme(value: string | null): value is Theme {
-  return value === 'light' || value === 'dark';
-}
-
-function getSystemTheme() {
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-}
-
-function applyTheme(theme: Theme) {
-  document.documentElement.dataset.theme = theme;
-  document.documentElement.style.colorScheme = theme;
+function ThemeToggle({ className }: { className: string }) {
+  return (
+    <button
+      type="button"
+      onClick={() => window.dispatchEvent(new Event('bowling:toggle-theme'))}
+      className={`theme-toggle ${className}`}
+    >
+      <span className="theme-toggle-to-light" title="Helles Design">
+        <span aria-hidden="true">☀</span>
+        <span className="sr-only">Helles Design aktivieren</span>
+      </span>
+      <span className="theme-toggle-to-dark" title="Dunkles Design">
+        <span aria-hidden="true">☾</span>
+        <span className="sr-only">Dunkles Design aktivieren</span>
+      </span>
+    </button>
+  );
 }
 
 export default function Navigation() {
   const pathname = usePathname();
-  const [theme, setTheme] = useState<Theme>('light');
-
-  useEffect(() => {
-    const media = window.matchMedia('(prefers-color-scheme: dark)');
-    const savedTheme = localStorage.getItem(THEME_STORAGE_KEY);
-    const initialTheme = isTheme(savedTheme) ? savedTheme : getSystemTheme();
-
-    applyTheme(initialTheme);
-    setTheme(initialTheme);
-
-    const onSystemThemeChange = (event: MediaQueryListEvent) => {
-      if (isTheme(localStorage.getItem(THEME_STORAGE_KEY))) return;
-      const nextTheme = event.matches ? 'dark' : 'light';
-      applyTheme(nextTheme);
-      setTheme(nextTheme);
-    };
-
-    media.addEventListener('change', onSystemThemeChange);
-    return () => media.removeEventListener('change', onSystemThemeChange);
-  }, []);
-
-  const toggleTheme = () => {
-    const nextTheme = theme === 'dark' ? 'light' : 'dark';
-    localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
-    applyTheme(nextTheme);
-    setTheme(nextTheme);
-  };
 
   const isActive = (path: string) => {
     if (path === '/') return pathname === '/';
@@ -101,15 +76,7 @@ export default function Navigation() {
           </nav>
 
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className="theme-toggle hidden sm:inline-flex"
-              aria-label={theme === 'dark' ? 'Helles Design aktivieren' : 'Dunkles Design aktivieren'}
-              title={theme === 'dark' ? 'Helles Design' : 'Dunkles Design'}
-            >
-              {theme === 'dark' ? '☀' : '☾'}
-            </button>
+            <ThemeToggle className="hidden sm:inline-flex" />
             <Link href="/upload" onClick={handleUploadClick} className="inline-flex rounded-full bg-coral px-3 py-2 text-sm font-black text-lane-950 shadow-[0_10px_22px_rgba(255,140,105,0.22)] transition hover:-translate-y-0.5 hover:bg-[#ff9d80] sm:px-4">
               <span className="sm:hidden">Upload</span>
               <span className="hidden sm:inline">Neuer Upload</span>
@@ -139,15 +106,7 @@ export default function Navigation() {
         </div>
       </nav>
 
-      <button
-        type="button"
-        onClick={toggleTheme}
-        className="theme-toggle fixed bottom-24 right-4 z-50 md:hidden"
-        aria-label={theme === 'dark' ? 'Helles Design aktivieren' : 'Dunkles Design aktivieren'}
-        title={theme === 'dark' ? 'Helles Design' : 'Dunkles Design'}
-      >
-        {theme === 'dark' ? '☀' : '☾'}
-      </button>
+      <ThemeToggle className="fixed bottom-24 right-4 z-50 md:hidden" />
     </>
   );
 }

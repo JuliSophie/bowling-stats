@@ -231,6 +231,15 @@ select {
     border-color: var(--border);
   }
 
+  .theme-toggle > span {
+    @apply grid h-full w-full place-items-center;
+  }
+
+  :root[data-theme="dark"] .theme-toggle-to-dark,
+  :root:not([data-theme="dark"]) .theme-toggle-to-light {
+    display: none;
+  }
+
   .info-tip-button {
     @apply inline-flex h-4 w-4 items-center justify-center rounded-full border text-[10px] font-black leading-none transition;
     color: var(--muted);
